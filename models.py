@@ -104,7 +104,8 @@ def pome_mixture(dist_name, k=4):
         rng = np.random.RandomState(s)
         keep = X.std(0) > 1e-6
         jitter = dist_name in ("Gamma", "LogNormal", "Exponential")
-        prep = lambda A: (A[:, keep] + (rng.uniform(0, 1e-3, (len(A), keep.sum())) if jitter else 0)).astype(np.float32)
+        noise = 1e-2 if dist_name == "Gamma" else 1e-3   # Gamma MLE breaks on near-constant clusters
+        prep = lambda A: (A[:, keep] + (rng.uniform(0, noise, (len(A), keep.sum())) if jitter else 0)).astype(np.float32)
         A = prep(X)
         lab = KMeans(k, n_init=3, random_state=s).fit_predict(A)
         comps, priors = [], []
@@ -184,12 +185,22 @@ def kde(kernel):
 
 def parzen(X, s):
     """Parzen window with a compact (Epanechnikov) window; width = 2x median distance
-    to the 10th neighbour, so every flow has neighbours inside the window."""
+    to the 10th neighbour. A flow outside every window has density 0; instead of an
+    infinite score it gets a large constant + its distance to the nearest training flow,
+    so flows far outside the support still rank as more anomalous than flows just outside."""
     from sklearn.neighbors import KernelDensity, NearestNeighbors
     A = _sub(X, config.KDE_TRAIN_CAP, s)
-    h = 2 * float(np.median(NearestNeighbors(n_neighbors=11).fit(A).kneighbors(A)[0][:, -1])) + 1e-6
+    nn = NearestNeighbors(n_neighbors=11).fit(A)
+    h = 2 * float(np.median(nn.kneighbors(A)[0][:, -1])) + 1e-6
     m = KernelDensity(kernel="epanechnikov", bandwidth=h).fit(A)
-    return lambda Z: np.nan_to_num(-m.score_samples(Z), posinf=1e6)
+
+    def score(Z):
+        sc = -m.score_samples(Z)
+        out = ~np.isfinite(sc)
+        if out.any():
+            sc[out] = 1e6 + nn.kneighbors(Z[out], n_neighbors=1)[0][:, 0]
+        return sc
+    return score
 
 
 def gaussian_kde_scipy(X, s):
