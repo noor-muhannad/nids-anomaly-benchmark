@@ -1,0 +1,8 @@
+.venv/
+work/
+results/
+shards/
+__pycache__/
+*.pyc
+.DS_Store
+features/*.parquet

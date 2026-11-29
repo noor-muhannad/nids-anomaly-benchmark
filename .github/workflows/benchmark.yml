@@ -1,0 +1,117 @@
+name: NIDS Anomaly Benchmark
+
+on:
+  workflow_dispatch:
+    inputs:
+      time_limit:
+        description: "Time limit per model run (seconds)"
+        default: "900"
+        required: true
+      pcap_url:
+        description: "PCAP URL (default: CIC-IDS2017 Friday, Hugging Face mirror)"
+        default: "https://huggingface.co/datasets/bencorn/CICIDS2017/resolve/main/pcaps/Friday-WorkingHours.pcap"
+        required: true
+
+jobs:
+  prepare:
+    name: PCAP -> CICFlowMeter + Zeek
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+      - name: Free disk space (the PCAP is 8.3 GB)
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          df -h /
+      - name: Install tools
+        run: |
+          sudo apt-get update -q
+          echo "wireshark-common wireshark-common/install-setuid boolean false" | sudo debconf-set-selections
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q tshark libpcap0.8 tcpdump
+          docker pull zeek/zeek:latest
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Python packages
+        run: pip install "cicflowmeter==0.4.1" pandas pyarrow numpy
+      - name: Download, cut windows, run CICFlowMeter and Zeek
+        env:
+          PCAP_URL: ${{ inputs.pcap_url }}
+        run: bash prepare.sh
+      - name: Label flows and build feature tables
+        env:
+          PCAP_URL: ${{ inputs.pcap_url }}
+        run: python build_features.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: features
+          path: features/
+
+  run:
+    name: models shard ${{ matrix.shard }}
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 358
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - name: Install libraries (CPU-only PyTorch)
+        run: |
+          python -m pip install --upgrade pip wheel
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          while read -r pkg; do
+            [ -z "$pkg" ] && continue
+            pip install "$pkg" || echo "::warning::could not install $pkg"
+          done < requirements.txt
+      - uses: actions/download-artifact@v4
+        with:
+          name: features
+          path: features
+      - name: Run shard ${{ matrix.shard }} / 10
+        timeout-minutes: 340
+        env:
+          PCAP_URL: ${{ inputs.pcap_url }}
+        run: |
+          python run_benchmark.py --shard ${{ matrix.shard }} --num-shards 10 --workers 4 \
+            --time-limit ${{ inputs.time_limit }} 2>&1 | grep -E "^\[|runs" || true
+      - name: Upload shard results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: results-shard-${{ matrix.shard }}
+          path: results/
+          if-no-files-found: warn
+
+  merge:
+    needs: run
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install numpy pandas
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: results-shard-*
+          path: shards
+      - uses: actions/download-artifact@v4
+        with:
+          name: features
+          path: features
+      - name: Merge + dashboard
+        run: |
+          python merge_results.py shards
+          cp features/summary.json results/data_summary.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: benchmark-results
+          path: results/

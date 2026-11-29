@@ -1,0 +1,11 @@
+numpy
+scipy
+pandas
+pyarrow
+scikit-learn>=1.3
+pyod
+pomegranate
+stepmix
+zuko
+studenttmixture
+torch
