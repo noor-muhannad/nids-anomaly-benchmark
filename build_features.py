@@ -68,6 +68,12 @@ def load_zeek(raw):
             continue
         df = pd.read_json(f, lines=True)
         df["window"] = os.path.basename(d)
+        # Zeek's write order (and uids) can differ between runs; fix a deterministic row order
+        # so the seeded train/test sampling picks the same flows every run.
+        key = [c for c in ["ts", "id.orig_h", "id.orig_p", "id.resp_h", "id.resp_p", "proto",
+                           "duration", "orig_bytes", "resp_bytes", "orig_pkts", "resp_pkts",
+                           "conn_state", "history"] if c in df]
+        df = df.sort_values(key, kind="mergesort", na_position="first").reset_index(drop=True)
         frames.append(df)
     df = pd.concat(frames, ignore_index=True)
     df["attack_type"] = label(df["id.orig_h"], df["id.resp_h"], df["window"])

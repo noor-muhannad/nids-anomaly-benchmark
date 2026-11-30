@@ -96,6 +96,19 @@ def pome_mixture(dist_name, k=4):
     with pomegranate's EM. If EM turns numerically unstable (non-finite likelihoods), the
     k-means-initialised mixture is kept and the run is marked with a note."""
     def fit(X, s):
+        # Gamma MLE can break on near-constant clusters: retry once with larger jitter.
+        noises = (1e-3, 1e-2) if dist_name == "Gamma" else (1e-3,)
+        for i, nz in enumerate(noises):
+            try:
+                score = _fit(X, s, nz, strict=i < len(noises) - 1)
+                if i:
+                    fit.note = ((fit.note + "; ") if fit.note else "") + f"jitter raised to {nz:g}"
+                return score
+            except Exception:
+                if i == len(noises) - 1:
+                    raise
+
+    def _fit(X, s, noise, strict=False):
         import torch
         from sklearn.cluster import KMeans
         from pomegranate.gmm import GeneralMixtureModel
@@ -104,7 +117,6 @@ def pome_mixture(dist_name, k=4):
         rng = np.random.RandomState(s)
         keep = X.std(0) > 1e-6
         jitter = dist_name in ("Gamma", "LogNormal", "Exponential")
-        noise = 1e-2 if dist_name == "Gamma" else 1e-3   # Gamma MLE breaks on near-constant clusters
         prep = lambda A: (A[:, keep] + (rng.uniform(0, noise, (len(A), keep.sum())) if jitter else 0)).astype(np.float32)
         A = prep(X)
         lab = KMeans(k, n_init=3, random_state=s).fit_predict(A)
@@ -126,6 +138,8 @@ def pome_mixture(dist_name, k=4):
         priors = torch.tensor(np.array(priors) / np.sum(priors), dtype=torch.float32)
         init = GeneralMixtureModel(comps, priors=priors, verbose=False)
         ok = lambda m: bool(torch.isfinite(m.log_probability(torch.tensor(A[:2000]))).all())
+        if strict and not ok(init):
+            raise FloatingPointError("non-finite initial mixture")
         model, fit.note = init, None
         try:
             import copy
